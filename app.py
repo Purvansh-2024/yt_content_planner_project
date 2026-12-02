@@ -1,6 +1,8 @@
 import base64
 import json
 import os
+import re
+import time
 from datetime import date, timedelta
 
 import pandas as pd
@@ -253,12 +255,15 @@ with st.expander("💡 What problem does this tool solve?", expanded=False):
 # API key handling
 # ---------------------------------------------------------------------------
 def get_api_key() -> str | None:
-    # Priority: Streamlit secrets (for deployed app) -> env var -> sidebar input
-    if "GOOGLE_API_KEY" in st.secrets:
-        return st.secrets["GOOGLE_API_KEY"]
-    if os.environ.get("GOOGLE_API_KEY"):
-        return os.environ["GOOGLE_API_KEY"]
-    return None
+    # Priority: Streamlit secrets -> environment variable -> sidebar input.
+    try:
+        if "GOOGLE_API_KEY" in st.secrets:
+            return st.secrets["GOOGLE_API_KEY"]
+    except Exception:
+        # A local app may not have a secrets.toml file.
+        pass
+
+    return os.environ.get("GOOGLE_API_KEY") or None
 
 
 with st.sidebar:
@@ -278,11 +283,10 @@ with st.sidebar:
     schedule_days_per_week = st.slider("Upload days per week", 1, 7, 3)
     model_name = st.selectbox(
         "Gemini model",
-        ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"],
+        ["gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash"],
         index=0,
-        help="Model names as of the Gemini API's current lineup. "
-             "Older names like gemini-1.5-flash and gemini-2.0-flash "
-             "have been retired by Google and will 404.",
+        help="Choose a model enabled for your Google AI Studio project. "
+             "If one model is unavailable, try another supported option.",
     )
 
 # ---------------------------------------------------------------------------
@@ -323,6 +327,7 @@ Tone/style: {tone}
 Extra notes: {extra_notes}
 
 Generate a YouTube content plan with exactly {num_ideas} video ideas.
+Keep every field concise to reduce token usage. Do not include extra keys.
 
 Return ONLY valid JSON (no markdown fences, no commentary) matching this schema:
 
@@ -344,14 +349,76 @@ Make each idea distinct, specific to the niche, and genuinely useful — avoid g
 
 
 def build_chain(key: str, model: str):
+    # Disable the library's hidden retries so the app controls retry timing.
     llm = ChatGoogleGenerativeAI(
         model=model,
         google_api_key=key,
-        temperature=0.9,
+        temperature=0.7,
+        max_output_tokens=4096,
+        timeout=60,
+        max_retries=0,
     )
     prompt = ChatPromptTemplate.from_template(PROMPT_TEMPLATE)
     parser = JsonOutputParser()
     return prompt | llm | parser
+
+
+def generate_plan_with_retries(chain, inputs: dict, max_attempts: int = 3):
+    """Retry temporary overloads and short rate limits without retrying daily quota errors."""
+    for attempt in range(max_attempts):
+        try:
+            return chain.invoke(inputs)
+        except Exception as exc:
+            message = str(exc)
+            lower_message = message.lower()
+
+            is_unavailable = (
+                "503" in lower_message
+                or "unavailable" in lower_message
+                or "high demand" in lower_message
+                or "overloaded" in lower_message
+            )
+            is_rate_limit = "429" in lower_message or "resource_exhausted" in lower_message
+
+            if is_rate_limit:
+                daily_quota = any(term in lower_message for term in (
+                    "per day", "perday", "free tier", "quota exceeded",
+                    "generate_requests_per_day", "requests per day"
+                ))
+                if daily_quota:
+                    raise RuntimeError(
+                        "Your Gemini daily free-tier quota has been used. "
+                        "Wait for Google's quota reset, or review the project's "
+                        "usage limits and billing in Google AI Studio. "
+                        "This app cannot bypass Google's quota."
+                    ) from exc
+
+                short_limit = any(term in lower_message for term in (
+                    "per minute", "perminute", "requests per minute",
+                    "tokens per minute", "generate_requests_per_minute"
+                ))
+                if short_limit and attempt < max_attempts - 1:
+                    time.sleep(5 * (attempt + 1))
+                    continue
+
+                raise RuntimeError(
+                    "Gemini rate limit reached. Please wait before trying again. "
+                    "If the message mentions a daily free-tier quota, wait for its reset."
+                ) from exc
+
+            if is_unavailable and attempt < max_attempts - 1:
+                # Short exponential backoff for temporary 503 service overloads.
+                time.sleep(2 ** (attempt + 1))
+                continue
+
+            if is_unavailable:
+                raise RuntimeError(
+                    "Gemini is temporarily busy (503). Please wait a minute and try again."
+                ) from exc
+
+            raise
+
+    raise RuntimeError("Gemini did not respond after several attempts. Please try again.")
 
 
 def build_schedule(video_ideas: list[dict], days_per_week: int) -> pd.DataFrame:
@@ -540,22 +607,58 @@ if submitted:
         with st.spinner("Generating your content plan..."):
             try:
                 chain = build_chain(api_key, model_name)
-                result = chain.invoke({
-                    "niche": niche,
-                    "audience": audience or "general audience interested in this niche",
+                result = generate_plan_with_retries(chain, {
+                    "niche": niche.strip(),
+                    "audience": audience.strip() or "general audience interested in this niche",
                     "tone": tone,
-                    "extra_notes": extra_notes or "none",
+                    "extra_notes": extra_notes.strip() or "none",
                     "num_ideas": num_ideas,
                 })
+
+                # Basic output validation before displaying/exporting the plan.
+                if not isinstance(result, dict) or not isinstance(result.get("video_ideas"), list):
+                    raise ValueError(
+                        "Gemini returned an unexpected response format. "
+                        "Please try generating the plan again."
+                    )
+                if not result["video_ideas"]:
+                    raise ValueError("Gemini returned no video ideas. Please try again.")
+
                 st.session_state["plan"] = result
+                st.session_state["plan_niche"] = niche.strip()
+
+            except RuntimeError as e:
+                st.error(str(e))
+                st.caption(
+                    "Check your model's limits in Google AI Studio. "
+                    "Changing models does not increase a project's shared quota automatically."
+                )
             except Exception as e:
-                st.error(f"Something went wrong generating the plan: {e}")
+                error_text = str(e).lower()
+                if "404" in error_text or "not_found" in error_text:
+                    st.error(
+                        "The selected Gemini model was not found or is not enabled "
+                        "for this API project. Choose another model in the sidebar."
+                    )
+                elif "api key" in error_text or "permission_denied" in error_text or "401" in error_text:
+                    st.error(
+                        "The Gemini API key was rejected. Check that it is valid "
+                        "and belongs to the intended Google AI Studio project."
+                    )
+                else:
+                    st.error(
+                        "The content plan could not be generated. "
+                        "Please check your API key/model settings and try again."
+                    )
+                    with st.expander("Technical error details"):
+                        st.code(str(e))
 
 # ---------------------------------------------------------------------------
 # Display results
 # ---------------------------------------------------------------------------
 if "plan" in st.session_state:
     plan = st.session_state["plan"]
+    report_niche = st.session_state.get("plan_niche", niche)
 
     st.subheader("📋 Strategy Summary")
     st.info(plan.get("channel_summary", ""))
@@ -595,7 +698,7 @@ if "plan" in st.session_state:
             use_container_width=True,
         )
     with col3:
-        html_report = build_html_report(plan, schedule_df, niche)
+        html_report = build_html_report(plan, schedule_df, report_niche)
         st.download_button(
             "Download Report (HTML)",
             data=html_report,
