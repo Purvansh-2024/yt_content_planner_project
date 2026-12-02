@@ -7,7 +7,7 @@ from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 
@@ -172,7 +172,7 @@ st.markdown(
         </div>
         <div>
             <h1>AI YouTube Content Planner</h1>
-            <p>LangChain + Gemini agent that generates video ideas, SEO titles,
+            <p>LangChain + Groq agent that generates video ideas, SEO titles,
             thumbnail concepts, and a weekly upload schedule for your channel.</p>
         </div>
     </div>
@@ -239,7 +239,7 @@ with st.expander("💡 What problem does this tool solve?", expanded=False):
             <tr>
                 <td>Cost</td>
                 <td class="manual-col">Strategist / premium SEO tool subscriptions</td>
-                <td class="ai-col">Free — bring your own Gemini API key</td>
+                <td class="ai-col">Free — bring your own Groq API key</td>
             </tr>
             <tr>
                 <td>Output format</td>
@@ -257,13 +257,13 @@ with st.expander("💡 What problem does this tool solve?", expanded=False):
 def get_api_key() -> str | None:
     # Priority: Streamlit secrets -> environment variable -> sidebar input.
     try:
-        if "GOOGLE_API_KEY" in st.secrets:
-            return st.secrets["GOOGLE_API_KEY"]
+        if "GROQ_API_KEY" in st.secrets:
+            return st.secrets["GROQ_API_KEY"]
     except Exception:
         # A local app may not have a secrets.toml file.
         pass
 
-    return os.environ.get("GOOGLE_API_KEY") or None
+    return os.environ.get("GROQ_API_KEY") or None
 
 
 with st.sidebar:
@@ -271,9 +271,9 @@ with st.sidebar:
     api_key = get_api_key()
     if not api_key:
         api_key = st.text_input(
-            "Gemini API Key",
+            "Groq API Key",
             type="password",
-            help="Get a free key at https://aistudio.google.com/apikey",
+            help="Get a free key at https://console.groq.com/keys",
         )
     else:
         st.success("API key loaded from secrets.")
@@ -282,10 +282,10 @@ with st.sidebar:
     num_ideas = st.slider("Number of video ideas", min_value=3, max_value=15, value=8)
     schedule_days_per_week = st.slider("Upload days per week", 1, 7, 3)
     model_name = st.selectbox(
-        "Gemini model",
-        ["gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash"],
+        "Groq model",
+        ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b"],
         index=0,
-        help="Choose a model enabled for your Google AI Studio project. "
+        help="Choose a model available in your Groq account. "
              "If one model is unavailable, try another supported option.",
     )
 
@@ -350,11 +350,11 @@ Make each idea distinct, specific to the niche, and genuinely useful — avoid g
 
 def build_chain(key: str, model: str):
     # Disable the library's hidden retries so the app controls retry timing.
-    llm = ChatGoogleGenerativeAI(
+    llm = ChatGroq(
         model=model,
-        google_api_key=key,
+        groq_api_key=key,
         temperature=0.7,
-        max_output_tokens=4096,
+        max_tokens=4096,
         timeout=60,
         max_retries=0,
     )
@@ -375,35 +375,39 @@ def generate_plan_with_retries(chain, inputs: dict, max_attempts: int = 3):
             is_unavailable = (
                 "503" in lower_message
                 or "unavailable" in lower_message
-                or "high demand" in lower_message
+                or "over capacity" in lower_message
                 or "overloaded" in lower_message
             )
-            is_rate_limit = "429" in lower_message or "resource_exhausted" in lower_message
+            is_rate_limit = (
+                "429" in lower_message
+                or "rate_limit" in lower_message
+                or "rate limit" in lower_message
+            )
 
             if is_rate_limit:
                 daily_quota = any(term in lower_message for term in (
-                    "per day", "perday", "free tier", "quota exceeded",
-                    "generate_requests_per_day", "requests per day"
+                    "per day", "requests per day", "tokens per day",
+                    "(rpd)", "(tpd)", "daily"
                 ))
                 if daily_quota:
                     raise RuntimeError(
-                        "Your Gemini daily free-tier quota has been used. "
-                        "Wait for Google's quota reset, or review the project's "
-                        "usage limits and billing in Google AI Studio. "
-                        "This app cannot bypass Google's quota."
+                        "Your Groq daily quota has been used. "
+                        "Wait for the limit to reset, or review your usage "
+                        "limits in the Groq Console. "
+                        "This app cannot bypass Groq's quota."
                     ) from exc
 
                 short_limit = any(term in lower_message for term in (
-                    "per minute", "perminute", "requests per minute",
-                    "tokens per minute", "generate_requests_per_minute"
+                    "per minute", "requests per minute", "tokens per minute",
+                    "(rpm)", "(tpm)", "try again in"
                 ))
                 if short_limit and attempt < max_attempts - 1:
                     time.sleep(5 * (attempt + 1))
                     continue
 
                 raise RuntimeError(
-                    "Gemini rate limit reached. Please wait before trying again. "
-                    "If the message mentions a daily free-tier quota, wait for its reset."
+                    "Groq rate limit reached. Please wait before trying again. "
+                    "If the message mentions a daily limit, wait for its reset."
                 ) from exc
 
             if is_unavailable and attempt < max_attempts - 1:
@@ -413,12 +417,12 @@ def generate_plan_with_retries(chain, inputs: dict, max_attempts: int = 3):
 
             if is_unavailable:
                 raise RuntimeError(
-                    "Gemini is temporarily busy (503). Please wait a minute and try again."
+                    "Groq is temporarily busy (503). Please wait a minute and try again."
                 ) from exc
 
             raise
 
-    raise RuntimeError("Gemini did not respond after several attempts. Please try again.")
+    raise RuntimeError("Groq did not respond after several attempts. Please try again.")
 
 
 def build_schedule(video_ideas: list[dict], days_per_week: int) -> pd.DataFrame:
@@ -600,7 +604,7 @@ def build_html_report(plan: dict, schedule_df: pd.DataFrame, niche: str) -> str:
 # ---------------------------------------------------------------------------
 if submitted:
     if not api_key:
-        st.error("Please enter your Gemini API key in the sidebar first.")
+        st.error("Please enter your Groq API key in the sidebar first.")
     elif not niche.strip():
         st.error("Please enter a channel niche/topic.")
     else:
@@ -618,11 +622,11 @@ if submitted:
                 # Basic output validation before displaying/exporting the plan.
                 if not isinstance(result, dict) or not isinstance(result.get("video_ideas"), list):
                     raise ValueError(
-                        "Gemini returned an unexpected response format. "
+                        "Groq returned an unexpected response format. "
                         "Please try generating the plan again."
                     )
                 if not result["video_ideas"]:
-                    raise ValueError("Gemini returned no video ideas. Please try again.")
+                    raise ValueError("Groq returned no video ideas. Please try again.")
 
                 st.session_state["plan"] = result
                 st.session_state["plan_niche"] = niche.strip()
@@ -630,20 +634,20 @@ if submitted:
             except RuntimeError as e:
                 st.error(str(e))
                 st.caption(
-                    "Check your model's limits in Google AI Studio. "
-                    "Changing models does not increase a project's shared quota automatically."
+                    "Check your limits in the Groq Console. "
+                    "Changing models may have separate limits per model."
                 )
             except Exception as e:
                 error_text = str(e).lower()
-                if "404" in error_text or "not_found" in error_text:
+                if "404" in error_text or "model_not_found" in error_text or "decommissioned" in error_text:
                     st.error(
-                        "The selected Gemini model was not found or is not enabled "
-                        "for this API project. Choose another model in the sidebar."
+                        "The selected Groq model was not found or is no longer available. "
+                        "Choose another model in the sidebar."
                     )
-                elif "api key" in error_text or "permission_denied" in error_text or "401" in error_text:
+                elif "api key" in error_text or "invalid_api_key" in error_text or "401" in error_text:
                     st.error(
-                        "The Gemini API key was rejected. Check that it is valid "
-                        "and belongs to the intended Google AI Studio project."
+                        "The Groq API key was rejected. Check that it is valid "
+                        "and copied correctly from console.groq.com."
                     )
                 else:
                     st.error(
